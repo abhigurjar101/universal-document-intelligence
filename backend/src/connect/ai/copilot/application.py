@@ -8,7 +8,6 @@ R2...); the answer keeps only marks for those records (`cite`).
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
@@ -16,7 +15,6 @@ from typing import Protocol
 from uuid import UUID, uuid4
 
 from connect.ai.copilot.domain import (
-    MAX_TURNS,
     NOT_FOUND,
     Conversation,
     Found,
@@ -24,19 +22,13 @@ from connect.ai.copilot.domain import (
     cite,
     clean_question,
     clean_title,
-    facts_for_model,
     title_of,
 )
+from connect.ai.copilot.graph import answer_question
 from connect.integrations.ports import (
     LanguageModel,
-    LlmConversation,
     LlmError,
     LlmMessage,
-    LlmTextDelta,
-    LlmToolCall,
-    LlmToolResult,
-    LlmToolSpec,
-    LlmTurnEnd,
 )
 from connect.platform.common.errors import (
     NotFoundError,
@@ -46,7 +38,6 @@ from connect.platform.common.errors import (
 from connect.platform.common.time import utcnow
 
 HISTORY = 10
-MAX_FOUND = 10
 
 SYSTEM = (
     "You are the copilot inside {organization}'s workspace. You answer questions about the "
@@ -95,24 +86,6 @@ class ConversationStore(Protocol):
     async def add_message(self, message: Message) -> None: ...
 
     async def messages(self, tenant_id: UUID, conversation_id: UUID) -> list[Message]: ...
-
-
-SCHEMA: Mapping[str, object] = {
-    "type": "object",
-    "properties": {"query": {"type": "string", "description": "Words to search for."}},
-    "required": ["query"],
-}
-
-
-def _turn(conversation: LlmConversation) -> tuple[str, LlmTurnEnd | None]:
-    text: list[str] = []
-    end: LlmTurnEnd | None = None
-    for item in conversation.stream_turn():
-        if isinstance(item, LlmTextDelta):
-            text.append(item.text)
-        else:
-            end = item
-    return "".join(text), end
 
 
 class Copilot:
@@ -249,43 +222,16 @@ class Copilot:
         tools: Sequence[CopilotTool],
         history: Sequence[LlmMessage],
     ) -> tuple[str, dict[str, Found]]:
-        by_name = {tool.name: tool for tool in tools}
-        specs = [LlmToolSpec(t.name, t.description, SCHEMA) for t in tools]
-        refs: dict[str, Found] = {}
         system = SYSTEM.format(organization=self._organization)
         try:
-            conversation = await asyncio.to_thread(
-                lambda: model.start(system=system, tools=specs, messages=history)
+            return await answer_question(
+                model,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                tools=tools,
+                access=self._access,
+                history=history,
+                system=system,
             )
-            for round_ in range(MAX_TURNS + 1):
-                text, end = await asyncio.to_thread(_turn, conversation)
-                if end is None or end.stop_reason != "tool_use" or round_ == MAX_TURNS:
-                    return text, refs
-                results = [
-                    await self._run(call, by_name, tenant_id, user_id, refs)
-                    for call in end.tool_calls
-                ]
-                conversation.add_tool_results(results)
         except LlmError as error:
             raise ServiceUnavailableError("the copilot could not answer just now") from error
-        return "", refs
-
-    async def _run(
-        self,
-        call: LlmToolCall,
-        by_name: Mapping[str, CopilotTool],
-        tenant_id: UUID,
-        user_id: UUID,
-        refs: dict[str, Found],
-    ) -> LlmToolResult:
-        tool = by_name.get(call.name)
-        # Checked again before it runs: the permission may have changed mid-answer.
-        if tool is None or not await self._access.allowed(tenant_id, user_id, tool.permission):
-            return LlmToolResult(call.id, "That tool is not available.", is_error=True)
-        found = (await tool.run(tenant_id, user_id, call.arguments))[:MAX_FOUND]
-        marked: list[tuple[str, Found]] = []
-        for item in found:
-            ref = f"R{len(refs) + 1}"
-            refs[ref] = item
-            marked.append((ref, item))
-        return LlmToolResult(call.id, facts_for_model(marked))

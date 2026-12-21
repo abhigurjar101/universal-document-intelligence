@@ -2636,8 +2636,12 @@ forbidden_modules = [
     "connect.platform.persistence",
     "connect.integrations",
     "connect.ai.copilot.application",
+    "connect.ai.copilot.graph",
     "connect.ai.copilot.infrastructure",
     "connect.ai.copilot.api",
+    "langgraph",
+    "langchain_core",
+    "langsmith",
 ]
 
 [[tool.importlinter.contracts]]
@@ -2650,15 +2654,51 @@ forbidden_modules = [
     "connect.platform.persistence",
     "connect.integrations.llm",
     "anthropic",
+    "langgraph",
+    "langchain_core",
+    "langsmith",
     "connect.ai.copilot.infrastructure",
     "connect.ai.copilot.api",
 ]
+# The application calls the graph module. It does not import LangGraph itself.
+allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 name = "Copilot imports no module and no host"
 type = "forbidden"
 source_modules = ["connect.ai.copilot"]
 forbidden_modules = ["connect.hosts", "connect.composition", "connect.modules"]
+
+[[tool.importlinter.contracts]]
+name = "LangGraph stays in product AI graph code"
+type = "forbidden"
+source_modules = [
+    "connect.modules",
+    "connect.hosts",
+    "connect.composition",
+    "connect.integrations",
+    "connect.platform",
+    "connect.ai.agents",
+    "connect.ai.metering",
+    "connect.ai.tools",
+    "connect.ai.prompts",
+    "connect.ai.retrieval",
+    "connect.ai.evaluations",
+    "connect.ai.copilot.application",
+    "connect.ai.copilot.domain",
+    "connect.ai.copilot.api",
+    "connect.ai.copilot.infrastructure",
+]
+forbidden_modules = ["langgraph", "langchain", "langchain_core", "langsmith"]
+# Application may call the graph module; it may not import LangGraph itself.
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "No hosted LangSmith tracer in product code"
+type = "forbidden"
+source_modules = ["connect"]
+forbidden_modules = ["langsmith"]
+allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 name = "AI usage meter imports no module and no host"

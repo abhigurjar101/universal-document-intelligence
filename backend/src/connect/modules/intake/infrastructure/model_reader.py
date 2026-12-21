@@ -1,9 +1,9 @@
 """Field readers that ask the language model for values: one from the words already read,
 one from pictures of the pages.
 
-Both ask for an answer in JSON text rather than a tool call, because the model in our own
-Azure subscription is used without tools. Either way, every value the model gives is only
-a claim: the reading keeps it only when its quote is found in the words on that page.
+Both ask for an answer in JSON text rather than a tool call. Either way, every value the
+model gives is only a claim: the reading keeps it only when its quote is found in the
+words on that page.
 """
 
 from __future__ import annotations
