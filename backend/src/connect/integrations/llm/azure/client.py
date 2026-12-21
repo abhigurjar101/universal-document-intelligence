@@ -2,9 +2,10 @@
 
 Calls the Chat Completions API of one Azure OpenAI deployment:
 `POST {endpoint}/openai/deployments/{deployment}/chat/completions?api-version=...`
-with the resource's `api-key`. It answers in one piece (no streaming) and offers no tools,
-which is all Sam's Brain, drafts and reports need. The public concierge, which uses tools,
-stays on its own model.
+with the resource's `api-key`. It answers in one piece (no streaming). Tools are offered
+when the caller passes them, so the copilot can search the organization's records on this
+same deployment. A call with no tools sends no tools, which is what Sam's Brain, drafts
+and reports need. The public concierge stays on its own model.
 
 A message with images is sent as content parts: the text, then one `image_url` part per
 image with the PNG as a `data:` address, the standard chat-completions shape for a model
@@ -17,6 +18,7 @@ prompt, or the model's answer.
 from __future__ import annotations
 
 import base64
+import json
 import re
 from collections.abc import Generator, Sequence
 from typing import Any, cast
@@ -27,9 +29,11 @@ import structlog
 
 from connect.integrations.ports import (
     LlmError,
+    LlmMalformedOutput,
     LlmMessage,
     LlmRateLimited,
     LlmTextDelta,
+    LlmToolCall,
     LlmToolResult,
     LlmToolSpec,
     LlmTurnEnd,
@@ -85,6 +89,54 @@ def _usage(payload: dict[str, Any], deployment: str) -> LlmUsage | None:
     )
 
 
+def _tool_specs(tools: Sequence[LlmToolSpec]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": dict(tool.input_schema),
+            },
+        }
+        for tool in tools
+    ]
+
+
+def _tool_calls(raw: object) -> tuple[LlmToolCall, ...]:
+    if not isinstance(raw, list) or not raw:
+        return ()
+    calls: list[LlmToolCall] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise LlmMalformedOutput("tool call could not be parsed")
+        call = cast(dict[str, Any], item)
+        function = call.get("function")
+        if not isinstance(function, dict):
+            raise LlmMalformedOutput("tool call could not be parsed")
+        name = function.get("name")
+        call_id = call.get("id")
+        if not isinstance(name, str) or not name or not isinstance(call_id, str) or not call_id:
+            raise LlmMalformedOutput("tool call could not be parsed")
+        raw_args = function.get("arguments")
+        if raw_args in (None, ""):
+            arguments: dict[str, object] = {}
+        elif isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args)
+            except json.JSONDecodeError as exc:
+                raise LlmMalformedOutput("tool input could not be parsed") from exc
+            if not isinstance(parsed, dict):
+                raise LlmMalformedOutput("tool input could not be parsed")
+            arguments = {str(key): value for key, value in parsed.items()}
+        elif isinstance(raw_args, dict):
+            arguments = {str(key): value for key, value in raw_args.items()}
+        else:
+            raise LlmMalformedOutput("tool input could not be parsed")
+        calls.append(LlmToolCall(id=call_id, name=name, arguments=arguments))
+    return tuple(calls)
+
+
 class AzureConversation:
     def __init__(
         self,
@@ -92,6 +144,7 @@ class AzureConversation:
         send: Any,
         system: str,
         messages: list[dict[str, Any]],
+        tools: Sequence[LlmToolSpec] = (),
         reasoning: bool = False,
         deployment: str = "",
     ) -> None:
@@ -100,6 +153,7 @@ class AzureConversation:
         self._reasoning = reasoning
         self._system = system
         self._messages = messages
+        self._tools = _tool_specs(tools)
 
     def stream_turn(self) -> Generator[LlmTextDelta | LlmTurnEnd]:
         body: dict[str, Any] = {
@@ -110,18 +164,36 @@ class AzureConversation:
         }
         if self._reasoning:
             body["reasoning_effort"] = "low"
+        if self._tools:
+            body["tools"] = self._tools
+            body["tool_choice"] = "auto"
         payload = self._send(body)
         usage = _usage(payload, self._deployment)
         choices = payload.get("choices")
         choice = cast(dict[str, Any], choices[0]) if isinstance(choices, list) and choices else {}
         reason = choice.get("finish_reason")
         message = choice.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
+        msg = cast(dict[str, Any], message) if isinstance(message, dict) else {}
+        content = msg.get("content")
         if reason == "content_filter":
             yield LlmTurnEnd(stop_reason="refusal", usage=usage)
             return
+        # A cut-off tool call is not run: its arguments may be incomplete.
         if reason == "length":
             yield LlmTurnEnd(stop_reason="truncated", usage=usage)
+            return
+        calls = _tool_calls(msg.get("tool_calls"))
+        if calls:
+            self._messages.append(
+                {
+                    "role": "assistant",
+                    "content": content if isinstance(content, str) else None,
+                    "tool_calls": msg.get("tool_calls"),
+                }
+            )
+            if isinstance(content, str) and content:
+                yield LlmTextDelta(text=content)
+            yield LlmTurnEnd(stop_reason="tool_use", tool_calls=calls, usage=usage)
             return
         if not isinstance(content, str) or not content.strip():
             raise LlmError("the model returned no text")
@@ -129,7 +201,14 @@ class AzureConversation:
         yield LlmTurnEnd(stop_reason="end", usage=usage)
 
     def add_tool_results(self, results: Sequence[LlmToolResult]) -> None:
-        raise LlmError("this model is used without tools")
+        for result in results:
+            self._messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": result.call_id,
+                    "content": result.content,
+                }
+            )
 
 
 class AzureOpenAiLanguageModel:
@@ -199,12 +278,11 @@ class AzureOpenAiLanguageModel:
     ) -> AzureConversation:
         if not self.configured:
             raise IntegrationNotConfigured("Azure OpenAI is not configured")
-        if tools:
-            raise LlmError("this model is used without tools")
         return AzureConversation(
             send=self._post,
             system=system,
             messages=[_message(item) for item in messages],
+            tools=tools,
             reasoning=bool(_REASONING.match(self._deployment)),
             deployment=self._deployment,
         )

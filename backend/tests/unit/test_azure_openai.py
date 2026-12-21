@@ -12,10 +12,13 @@ from connect.integrations.llm.azure.client import (
     clean_endpoint,
 )
 from connect.integrations.ports import (
-    LlmError,
+    LlmMalformedOutput,
     LlmMessage,
     LlmRateLimited,
+    LlmTextDelta,
+    LlmToolResult,
     LlmToolSpec,
+    LlmTurnEnd,
 )
 from connect.modules.outreach.application.ports import WriterError
 from connect.modules.outreach.infrastructure.writer import LlmWriter
@@ -96,11 +99,109 @@ def test_only_https_endpoints_and_safe_names_are_accepted() -> None:
         assert seen == []
 
 
-def test_it_offers_no_tools() -> None:
-    model, _ = _model()
-    spec = LlmToolSpec(name="x", description="y", input_schema={})
-    with pytest.raises(LlmError):
-        model.start(system="s", tools=[spec], messages=[LlmMessage(role="user", content="hi")])
+def test_tools_are_sent_and_a_tool_call_is_read_back() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if any(message.get("role") == "tool" for message in body["messages"]):
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"content": "Order A100 [R1]."}, "finish_reason": "stop"}
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "find_orders",
+                                        "arguments": '{"query": "A100"}',
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            },
+        )
+
+    seen: list[httpx.Request] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return respond(request)
+
+    model, _ = _model(handler=httpx.MockTransport(record))
+    spec = LlmToolSpec(
+        name="find_orders",
+        description="Find orders.",
+        input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
+    )
+    conversation = model.start(
+        system="s", tools=[spec], messages=[LlmMessage(role="user", content="A100")]
+    )
+    first = list(conversation.stream_turn())
+    end = first[-1]
+    assert isinstance(end, LlmTurnEnd)
+    assert end.stop_reason == "tool_use"
+    assert end.tool_calls[0].name == "find_orders"
+    assert end.tool_calls[0].arguments == {"query": "A100"}
+    sent = json.loads(seen[0].content)
+    assert sent["tools"][0]["function"]["name"] == "find_orders"
+    assert sent["tool_choice"] == "auto"
+    conversation.add_tool_results([LlmToolResult("call-1", "[R1] Order A100: delivered")])
+    second = list(conversation.stream_turn())
+    assert second[0] == LlmTextDelta("Order A100 [R1].")
+    follow = json.loads(seen[1].content)
+    assert follow["messages"][-1] == {
+        "role": "tool",
+        "tool_call_id": "call-1",
+        "content": "[R1] Order A100: delivered",
+    }
+    assert KEY.encode() not in seen[0].content and KEY.encode() not in seen[1].content
+
+
+def test_a_tool_call_that_is_not_json_is_refused() -> None:
+    model, _ = _model(
+        handler=_always(
+            httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call-1",
+                                        "function": {"name": "find_orders", "arguments": "{no"},
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+    )
+    conversation = model.start(
+        system="s",
+        tools=[LlmToolSpec(name="find_orders", description="Find orders.", input_schema={})],
+        messages=[LlmMessage(role="user", content="A100")],
+    )
+    with pytest.raises(LlmMalformedOutput):
+        list(conversation.stream_turn())
 
 
 def test_a_model_that_is_not_configured_says_so() -> None:
